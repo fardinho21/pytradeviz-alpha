@@ -426,6 +426,7 @@ class PyTradeViz:
 
         #set price data for indicators_objec 
 
+    #Window and UI Elements initialization
     def initialize_window(self, tk: ModuleType) -> None:
         self.window = tk.Tk()
         self.window.configure(bg=self.window_color)
@@ -458,6 +459,7 @@ class PyTradeViz:
         file_menu.add_command(label="Exit", command=self.window.destroy)
         return file_menu
 
+    # Data file handling methods
     def open_data_file(self) -> None:
         path = filedialog.askopenfilename(
             parent=self.window, title="Open Data File", initialdir=DATA_DIRECTORY,
