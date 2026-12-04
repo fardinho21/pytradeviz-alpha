@@ -115,11 +115,25 @@ class LevelsOnEveryTimeframeTests(unittest.TestCase):
     def drawn_lines(self) -> int:
         return sum(1 for item in self.viz._levels_items if self.viz.canvas.type(item) == "line")
 
+    def scroll_to(self, index: int) -> None:
+        canvas = self.viz.canvas
+        total = canvas.bbox("all")[2]
+        canvas.xview_moveto(max(0.0, (self.viz.candle_x(index) - canvas.winfo_width() / 2) / total))
+        self.viz.window.update()
+
     def test_levels_are_drawn_on_every_tab(self):
+        # Only the levels in view are drawn and the first weeks of the sample data have none,
+        # so every tab is scrolled to the candle of the oldest day that has a level.
+        finder = self.viz.levels_for_chart()[0]
+        windows = self.viz.levels_applied["windows"]
+        first_day = next(day for day in range(finder.count)
+                         if any(finder.levels_at(day, window) for window in windows))
         for label in TIMEFRAMES:
             with self.subTest(tab=label):
                 self.viz.select_timeframe(label)
                 self.viz.window.update()
+                candle_of_day, _ = self.viz.timeframe_map()
+                self.scroll_to(candle_of_day[first_day])
                 self.viz.draw_levels()
                 self.viz.window.update()
                 self.assertGreater(self.drawn_lines(), 0)

@@ -13,7 +13,7 @@ from typing import Any, List, Optional
 from paginated_price_data import PaginatedPriceData
 from pytradeviz import PyTradeViz
 
-AMZN_PATH = Path(__file__).resolve().parents[1] / "data" / "AMZN_10_year_OHLC.csv"
+AMZN_PATH = Path(__file__).resolve().parents[1] / "data" / "AMZN_29_year_OHLCV.csv"
 
 
 class NoTickerSource:
@@ -44,7 +44,7 @@ class TickerLabelTests(unittest.TestCase):
         source = PaginatedPriceData(AMZN_PATH, require_named_columns=True)
         self.show(source)
         expected_close = self.viz.price_data[-1][4]
-        self.assertEqual(self.viz.ticker_label.cget("text"), f"AMZN  {expected_close:.8g}")
+        self.assertEqual(self.viz.ticker_label.cget("text"), f"AMZN/USD  {expected_close:.8g}")
         placement = self.viz.ticker_label.place_info()
         self.assertEqual((placement["x"], placement["y"], placement["anchor"]), ("0", "0", "nw"))
 
@@ -53,7 +53,7 @@ class TickerLabelTests(unittest.TestCase):
         self.show(source)
         self.viz.load_more_data()
         expected_close = self.viz.price_data[-1][4]
-        self.assertEqual(self.viz.ticker_label.cget("text"), f"AMZN  {expected_close:.8g}")
+        self.assertEqual(self.viz.ticker_label.cget("text"), f"AMZN/USD  {expected_close:.8g}")
 
     def test_label_shows_only_the_price_when_the_file_names_no_ticker(self) -> None:
         rows = [[["2024", "01", "02"], 1.0, 3.0, 0.5, 2.5, {"rsi": None}]]

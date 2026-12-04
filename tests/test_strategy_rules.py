@@ -15,7 +15,7 @@ from strategy_rules import (
     compound_return, condition_signals, default_strategy, indicator_values, is_period_text,
     next_default_rule, percent_text, rule_strategy, rule_text, rule_trades, trade_returns,
 )
-from test_strategies import NOT_NUMBER_TEXT, candles, load_price_rows
+from test_strategies import NOT_NUMBER_TEXT, before_2026, candles, load_price_rows
 from trend import wilder_rsi
 
 # The rows of the window as it opens: buy on RSI(7) falling below 30, sell on it rising above 70.
@@ -1092,11 +1092,11 @@ class ReturnTests(unittest.TestCase):
 
 
 class RealPriceTests(unittest.TestCase):
-    """Strategies tested on four years of daily XRP prices."""
+    """Strategies tested on eight years of daily XRP prices."""
 
     @classmethod
     def setUpClass(cls) -> None:
-        cls.rows = load_price_rows()
+        cls.rows = before_2026(load_price_rows())
         highs, lows, cls.closes = ([row[column] for row in cls.rows] for column in (2, 3, 4))
         cls.values = {(RSI, period): wilder_rsi(cls.closes, period) for period in (7, 14)}
         cls.values[ADX, 14] = adx_components(highs, lows, cls.closes, 14)[0]
@@ -1214,7 +1214,7 @@ class RealPriceTests(unittest.TestCase):
             (RuleStrategy((dip,), (trending, rsi_14_sell), Decimal(50), Decimal(20)), None),
             (RuleStrategy((dip, calm), (Rule(RSI, 7, IS_ABOVE, Decimal(50)),), Decimal(1), Decimal(1)), None),
             (RuleStrategy((Rule(RSI, 7, IS_ABOVE, Decimal(100)),), (SELL_RULE,)), 0),
-            (RuleStrategy((BAND_BUY_RULE,), (BAND_SELL_RULE,)), 17),
+            (RuleStrategy((BAND_BUY_RULE,), (BAND_SELL_RULE,)), 33),
             (RuleStrategy((BAND_BUY_RULE,), (BAND_SELL_RULE,), Decimal(10), Decimal(5)), None),
             (RuleStrategy((BAND_BUY_RULE,), (), Decimal(20), Decimal(10)), None),
             (RuleStrategy((under,), (over,)), None),
@@ -1242,14 +1242,14 @@ class RealPriceTests(unittest.TestCase):
 
         under, over = narrow(IS_BELOW, LOWER_BAND, 2), narrow(IS_ABOVE, UPPER_BAND, 2)
         for strategy, count in (
-            (RuleStrategy((rsi(CROSSES_BELOW, 30, 2),), (rsi(CROSSES_ABOVE, 70, 2),)), 11),
-            (RuleStrategy((rsi(CROSSES_BELOW, 30, 3),), (rsi(CROSSES_ABOVE, 70, 3),)), 8),
+            (RuleStrategy((rsi(CROSSES_BELOW, 30, 2),), (rsi(CROSSES_ABOVE, 70, 2),)), 25),
+            (RuleStrategy((rsi(CROSSES_BELOW, 30, 3),), (rsi(CROSSES_ABOVE, 70, 3),)), 18),
             (RuleStrategy((rsi(CROSSES_BELOW, 30, 3),), (SELL_RULE,)), None),
             (RuleStrategy((rsi(CROSSES_BELOW, 30, 5),), (rsi(CROSSES_ABOVE, 70, 5),)), None),
             (RuleStrategy((rsi(IS_BELOW, 30, 2),), (rsi(IS_ABOVE, 70, 2),), Decimal(10), Decimal(5)), None),
             (RuleStrategy((rsi(IS_BELOW, 30, 4),), (rsi(IS_ABOVE, 70, 3),)), None),
-            (RuleStrategy((band(CROSSES_BELOW, LOWER_BAND, 2),), (band(CROSSES_ABOVE, UPPER_BAND, 2),)), 11),
-            (RuleStrategy((band(CROSSES_BELOW, LOWER_BAND, 3),), (band(CROSSES_ABOVE, UPPER_BAND, 3),)), 7),
+            (RuleStrategy((band(CROSSES_BELOW, LOWER_BAND, 2),), (band(CROSSES_ABOVE, UPPER_BAND, 2),)), 24),
+            (RuleStrategy((band(CROSSES_BELOW, LOWER_BAND, 3),), (band(CROSSES_ABOVE, UPPER_BAND, 3),)), 14),
             (RuleStrategy((band(IS_BELOW, LOWER_BAND, 2),), (band(IS_ABOVE, UPPER_BAND, 2),)), None),
             (RuleStrategy((under,), (narrow(IS_ABOVE, UPPER_BAND, 3),)), None),
             (RuleStrategy(

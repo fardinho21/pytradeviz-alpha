@@ -8,13 +8,14 @@ from typing import Any, Callable, Iterable, Set, Tuple
 from unittest import mock
 
 from candle import Candle
+from strategy_rules import default_strategy, rule_trades
 from test_minimize import CHART_POINT, MinimizeTestCase, choose_item, queue_press, queue_release
 from test_strategies_window import descendants, find_button, opened_windows, positional_boxes, type_order
 
 
 # Orders as they are typed in the Positional window: the entry price, the ROI and the stop loss.
 ORDER = ("0.5", "10", "5")
-ONE_TRADE = ("1.9", "100", "50")
+ONE_TRADE = ("3.7", "100", "50")
 
 
 class MinimizedTradeListTests(MinimizeTestCase):
@@ -84,24 +85,24 @@ class MinimizedTradeListTests(MinimizeTestCase):
     def test_trades_stay_highlighted_on_every_tab_while_the_list_is_minimized(self) -> None:
         window, results, tree = self.positional_results(*ORDER)
         days = set(self.viz.trade_indices)
-        self.assertEqual(len(days), 60)
+        self.assertEqual(len(days), 112)
         self.minimize(results)
         self.assert_highlighted(days)
         # Another tab highlights its candles that hold the days of the trades.
         self.viz.timeframe_buttons["2W"].invoke()
         self.viz.window.update()
         candles = self.holding_candles(days)
-        self.assertEqual(len(candles), 17)
+        self.assertEqual(len(candles), 45)
         self.assert_highlighted(candles)
         # A trade that is selected once the list is shown again is shown on that tab. The trade
-        # of 21 December 2020 is in the two weeks that start on the 14th.
+        # of 22 December 2020 is in the two weeks that start on the 14th.
         self.show_again("Positional Strategy")
         self.assert_highlighted(candles)
-        self.assertEqual(tree.item("20", "values")[0], "2020-12-21")
-        self.assertEqual(self.holding_candles({962}), {69})
-        tree.selection_set("20")
+        self.assertEqual(tree.item("19", "values")[0], "2020-12-22")
+        self.assertEqual(self.holding_candles({1139}), {81})
+        tree.selection_set("19")
         self.viz.window.update()
-        self.assert_shown_within(self.viz.uncovered_chart_span((window, results)), 69)
+        self.assert_shown_within(self.viz.uncovered_chart_span((window, results)), 81)
         self.minimize(results)
         self.viz.timeframe_buttons["Daily"].invoke()
         self.viz.window.update()
@@ -124,7 +125,7 @@ class MinimizedTradeListTests(MinimizeTestCase):
         self.minimize(order_list)
         rules, rule_list, _ = self.rule_results()
         rule_days = set(self.viz.trade_indices)
-        self.assertEqual((len(order_days), len(rule_days)), (60, 38))
+        self.assertEqual((len(order_days), len(rule_days)), (112, 75))
         self.assert_highlighted(rule_days)
         # Minimizing a list changes nothing. Showing the other one highlights its trades.
         self.minimize(rule_list)
@@ -178,7 +179,7 @@ class MinimizedTradeListTests(MinimizeTestCase):
         self.assertEqual(self.viz.window.tk.eval("after info"), "")
 
     def test_opening_a_data_file_closes_the_minimized_lists(self) -> None:
-        path = Path(__file__).resolve().parents[1] / "data" / "XRP_4_year_ohlc_no_vol.csv"
+        path = Path(__file__).resolve().parents[1] / "data" / "XRP_9_year_OHLCV.csv"
 
         def open_file() -> None:
             with mock.patch("pytradeviz.filedialog.askopenfilename", return_value=str(path)):
@@ -193,11 +194,11 @@ class MinimizedTradeListTests(MinimizeTestCase):
 
     def test_load_more_keeps_the_trades_of_a_minimized_list_highlighted(self) -> None:
         self.build_paginated_app()
-        tested = "15 trades. 365 daily candles tested, from 2018-05-04 to 2019-05-03."
+        tested = "13 trades. 365 daily candles tested, from 2017-11-09 to 2018-11-08."
         window, results, tree = self.positional_results(*ORDER)
         self.assertEqual(self.summary(results).splitlines()[0], tested)
         days = set(self.viz.trade_indices)
-        self.assertEqual(len(days), 30)
+        self.assertEqual(len(days), 25)
         self.minimize(results)
         # The button that loads the next page of the file is in reach of the mouse now.
         self.viz.load_more_button.invoke()
@@ -216,7 +217,7 @@ class MinimizedTradeListTests(MinimizeTestCase):
         self.show_again("Positional Strategy")
         self.assert_shown(window, results)
         self.assertEqual(self.summary(results).splitlines()[0], tested)
-        self.assertEqual(len(tree.get_children()), 15)
+        self.assertEqual(len(tree.get_children()), 13)
 
     def check_list_made_while_its_window_is_minimized(self, minimize: Callable[[tk.Toplevel], Any]) -> None:
         self.build_paginated_app()
@@ -230,14 +231,16 @@ class MinimizedTradeListTests(MinimizeTestCase):
 
         with mock.patch.object(self.viz, "load_pages", side_effect=load_then_minimize):
             results, tree = self.press_test(window)
-        self.assertEqual(len(self.viz.price_data), 1392)
+        self.assertEqual(len(self.viz.price_data), len(self.rows))
         # The list is made out of sight, and waits with the window that it belongs to.
         self.assert_minimized(window, results)
         self.assertEqual(self.dock(), ["Indicator Based Strategy"])
         self.assertEqual(self.presses, [])
         # Its trades are highlighted and the first of them is selected, as in a list that is shown.
-        days = set(self.viz.trade_indices)
-        self.assertEqual((len(tree.get_children()), len(days)), (19, 38))
+        trades = rule_trades(self.rows, default_strategy())
+        days = {
+            index for trade in trades for index in (trade.buy_index, trade.sell_index) if index is not None}
+        self.assertEqual(len(tree.get_children()), len(trades))
         self.assert_highlighted(days)
         self.assertEqual(tree.selection(), ("0",))
         # That trade is shown in the middle of the chart, no part of which the hidden windows cover.
@@ -270,7 +273,7 @@ class MinimizedTradeListTests(MinimizeTestCase):
 
     def test_selection_made_on_the_chart_while_a_list_is_minimized_is_kept(self) -> None:
         window, results, tree = self.positional_results(*ONE_TRADE)
-        self.assertEqual(self.viz.trade_indices, {1076, 1085})
+        self.assertEqual(self.viz.trade_indices, {56, 62})
         self.minimize(results)
         plain = self.body_color(11)
         self.viz.set_selection({10, 11, 12}, None)
@@ -280,7 +283,7 @@ class MinimizedTradeListTests(MinimizeTestCase):
         self.show_again("Positional Strategy")
         self.assertEqual(self.viz.selected_indices, {10, 11, 12})
         self.assertNotEqual(self.body_color(11), plain)
-        self.assertEqual(self.viz.trade_indices, {1076, 1085})
+        self.assertEqual(self.viz.trade_indices, {56, 62})
         find_button(results, "Close").invoke()
         self.viz.window.update()
         self.assertEqual(self.viz.selected_indices, {10, 11, 12})

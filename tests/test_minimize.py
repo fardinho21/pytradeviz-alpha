@@ -157,10 +157,11 @@ class MinimizeAndShowAgainTests(MinimizeTestCase):
             window.destroy()
             self.viz.window.update()
 
-    def test_reset_about_and_label_windows_cannot_be_minimized(self) -> None:
+    def test_reset_about_price_update_settings_and_label_windows_cannot_be_minimized(self) -> None:
         openers = {
             "Reset": lambda: choose_item(self.viz, "Reset"),
             "About PyTradeViz": lambda: choose_item(self.viz, "File", "About"),
+            "Price Update Settings": lambda: choose_item(self.viz, "File", "Price Update Settings"),
             "Label selection": lambda: self.viz.open_label_window({10, 11, 12}),
         }
         for title, open_it in openers.items():

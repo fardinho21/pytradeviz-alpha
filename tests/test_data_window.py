@@ -19,7 +19,7 @@ from timeframes import timeframe_rows
 from pytradeviz import PyTradeViz
 from test_roi import load_price_rows
 
-FIXTURE = Path(__file__).resolve().parents[1] / "data" / "XRP_4_year_ohlc_no_vol.csv"
+FIXTURE = Path(__file__).resolve().parents[1] / "data" / "XRP_9_year_OHLCV.csv"
 
 
 def add_months(date: datetime.date, months: int) -> datetime.date:
@@ -199,7 +199,7 @@ class LoadAllButtonTests(unittest.TestCase):
     def setUp(self) -> None:
         source = PaginatedPriceData(FIXTURE)
         with FIXTURE.open(newline="", encoding="utf-8-sig") as file:
-            self.total = sum(1 for _ in csv.reader(file)) - 1
+            self.total = sum(1 for _ in csv.reader(file)) - 2
         self.source = source
         with contextlib.redirect_stdout(io.StringIO()):
             self.viz = PyTradeViz(tk, ttk, {"price_data": source.load_initial()}, data_source=source)

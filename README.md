@@ -6,6 +6,9 @@ Run the visualizer from the repository root with:
 python3 main.py
 ```
 
+Ctrl+C in that terminal closes the program as the close button of its window does. So do a
+`kill` and the terminal being closed.
+
 The application starts with no data loaded. The chart is empty and a
 "No price data is loaded" message is shown. Use **File → Open Data File** to
 choose a CSV file of OHLC data. The file must have a header row (the first
@@ -127,11 +130,17 @@ A tab starts from the indicator settings in use when you first open it. Switchin
 leaves select, ROI, export, support/resistance, and draw modes. Monthly tabs label the
 dates by month and year only. Labeled selections and exports made on a non-daily tab
 use that tab's aggregated candles.
-The menu bar has five items:
+The menu bar has six items:
 
 - **File**: *Open Data File* loads a CSV file as described above, replacing any
   data already shown. *Close Data File* clears the candles, RSI, price labels,
-  dates, and all labeled selections. *About* shows the program name, version, and Python version. *Exit* closes the
+  dates, and all labeled selections. *Price Update Settings* opens a window with what a price
+  update is to update, *Crypto* or *Stocks*, and the *Price source* to read the prices from,
+  of which *Yahoo Finance* is the only one for now. The program starts with *Stocks*. *Apply*
+  keeps the choices until the program is closed, and closes the window. *Cancel* closes it
+  and keeps nothing. The first choice decides the name that a price update asks Yahoo Finance
+  for, as described under the wifi icon below. Nothing reads the price source yet.
+  *About* shows the program name, version, and Python version. *Exit* closes the
   program.
 - **Indicators**: *Moving Averages* → *Simple* opens the simple moving average
   settings, and *Moving Averages* → *Exponential* opens an empty window for now.
@@ -262,6 +271,27 @@ The menu bar has five items:
   all drawings are cleared, and RSI is shown on the canvas. This applies to every timeframe
   tab. The loaded data, zoom level, labeled selections and scroll position are kept.
   *Cancel* closes the confirmation without changes.
+- **Wifi icon**: at the right end of the bar, above the row of tabs, where it stays when the
+  window is resized. Tk can hold it at the right end only on X11; on other systems it comes
+  straight after *Reset*. It can be chosen only while a data file is open, and a click on it
+  updates the prices of that file. The program reads the daily prices of the file's ticker
+  from its Yahoo Finance history page with a headless Firefox, for which it needs Firefox and
+  the `geckordp` package. That takes about ten seconds. The icon is blue for that time and
+  black again when it is done. The name that is asked for comes from the ticker and from
+  *Price Update Settings*: with *Stocks* it is what is before the slash (`NVDA` for
+  `NVDA/USD`), with *Crypto* both parts with a dash between them (`XRP-USD` for `XRP/USD`).
+  For a file that names no ticker a message says so. Yahoo Finance shows about the last year
+  of days. Those after the file's latest date are written at the end of the file, one line
+  each, with the date in the file's own format and the volume where the file has a volume
+  column. What the file held is left as it was. So is the chart: the new days are loaded with
+  the load buttons at the bottom right, like the rest of the file. A click during an update
+  starts no second one. Closing the file or opening another one ends the update, and nothing
+  is written. An update that fails says why in a message and writes nothing. That goes for a
+  file that another program changed after it was opened as well: open it again to update it.
+  The newest day can be one that is still trading. It is written as it stands at that moment,
+  and a later update does not correct it. When the setting does not match the file, as for a
+  crypto file under *Stocks*, Yahoo Finance can know another asset by that name, and its
+  prices are added without a warning.
 
 A window that the menus open keeps the mouse and the keyboard to itself while it is shown, so
 the chart behind it cannot be used. To put such a window aside, press the *Minimize* button
@@ -277,8 +307,9 @@ windows can be minimized, and one is shown at a time: a click on the button of a
 puts the window in use away first. About four buttons fit beside the tabs at the starting
 width of the main window, and more when their names are short or the window is wider. A
 button that does not fit is covered by the tabs or cut off, and its window is still shown by
-its menu item. The *Reset* confirmation, the *About* window and the prompt for the label of a
-selection have no *Minimize*. They are closed in a moment, and stay in front until then.
+its menu item. The *Reset* confirmation, the *Price Update Settings* and *About* windows and
+the prompt for the label of a selection have no *Minimize*. They are closed in a moment, and
+stay in front until then.
 
 A minimized window stays as you left it. Settings typed into it are kept, and *Apply* sets
 them on the tab that is shown when it is pressed. The trades of a minimized results list stay
@@ -419,5 +450,7 @@ The window can be resized or maximized.
 Run the tests with `python3 tests/run_tests.py`. It runs each test module in its
 own process, several at a time, and prints one line per module. Pass module names
 (for example `python3 tests/run_tests.py test_zoom`) to run a subset, or `-j N` to
-set the number of workers. Tk integration tests require a graphical display.
+set the number of workers. Tk integration tests require a graphical display. The
+price updater's tests that start a real Firefox are skipped unless
+`PRICE_UPDATER_FIREFOX=1` is set.
 `python3 -m unittest discover -s tests -v` still runs everything in one process.

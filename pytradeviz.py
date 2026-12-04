@@ -8,7 +8,9 @@ import csv
 import itertools
 import os
 import platform
+import signal
 import dataclasses
+from concurrent.futures import Future
 from types import ModuleType
 from typing import Any, Callable, Dict, List, Optional, Protocol, Sequence, Set, Tuple
 from candle import Candle
@@ -62,6 +64,8 @@ from trend import (
     validate_trend_settings,
 )
 
+from price_updater import PriceUpdater
+
 DATA_DIRECTORY = os.path.join(os.path.dirname(os.path.abspath(__file__)), "data")
 
 # Series that the indicator canvas can show. The first is shown when a file is opened.
@@ -78,6 +82,29 @@ INDICATOR_SERIES_TAGS: Tuple[str, ...] = ("rsi", "adx", "stoch", "willr", "indic
 TRADE_COLUMNS: Tuple[str, ...] = ("Entry date", "Entry price", "Sell date", "Sell price")
 # A column of a list of trades keeps this much room on each side of its longest text.
 TRADE_COLUMN_PADDING = 6
+# What a price update can be set to update, and where it can read the prices. The program starts
+# with stocks and with the first of the sources.
+PRICE_UPDATE_ASSETS: Tuple[str, ...] = ("Crypto", "Stocks")
+PRICE_SOURCES: Tuple[str, ...] = ("Yahoo Finance",)
+# How often the main window looks whether a price update has ended, in milliseconds.
+PRICE_UPDATE_CHECK_MS = 100
+# The signals that tell the program to end: Ctrl+C in its terminal, a kill, and that terminal
+# being closed. Windows has no SIGHUP.
+END_SIGNALS: Tuple[str, ...] = ("SIGINT", "SIGTERM", "SIGHUP")
+# How often the main window looks whether one of them has arrived, in milliseconds.
+END_SIGNAL_CHECK_MS = 200
+
+
+def price_source_ticker(ticker: Optional[str], asset: str) -> str:
+    """What Yahoo Finance calls the ticker of a data file, such as ``NVDA/USD``.
+
+    A stock goes by what is before the slash (``NVDA``), and crypto by both parts with a dash
+    between them (``BTC-USD``). A ticker without a slash is asked for as it is.
+    """
+    base, _, quote = (part.strip() for part in (ticker or "").partition("/"))
+    if asset == "Crypto" and base and quote:
+        return f"{base}-{quote}"
+    return base
 
 
 def format_setting_value(value: float) -> str:
@@ -116,6 +143,8 @@ class PriceDataSource(Protocol):
     def ticker(self) -> Optional[str]: ...
 
     def load_next(self) -> List[List[Any]]: ...
+
+    def append_records(self, lines: Sequence[str]) -> int: ...
 
 
 def default_trend_applied() -> Dict[str, Any]:
@@ -285,6 +314,16 @@ class PyTradeViz:
     # one, resolved at start-up. The canvas showing it is remembered until the button is released.
     drag_cursor: str = MOVE_CURSOR
     _drag_cursor_widget: Optional[tk.Canvas] = None
+    # The wifi item at the right end of the menu bar, and the blank item that holds it there.
+    wifi_icon: Any
+    menu_spacer: Any
+    # Width of the menu bar when the blank item was last sized for it.
+    _menu_bar_width: int = 0
+    # The icon that the wifi item shows while a price update is running, the Future of that run,
+    # and the id of the call that looks next whether it has ended.
+    wifi_busy_icon: Any
+    _price_update: Optional[Future] = None
+    _price_update_check: str = ""
     # The series drawn on the indicator canvas, one of INDICATOR_MODES.
     indicator_mode: str = "RSI"
     # Toggle box bounds in indicator canvas coordinates, keyed by mode.
@@ -364,6 +403,12 @@ class PyTradeViz:
         ]] = None
         # Candle index of each daily row for the active tab, and the last daily row of each candle.
         self._timeframe_map_cache: Optional[Tuple[Tuple[str, int], List[int], List[int]]] = None
+        # What a price update is to update and where it reads the prices, as set in the Price
+        # Update Settings window. The first decides the name that the prices are asked for
+        # under: see price_source_ticker. Nothing reads the second yet.
+        self.price_update_settings: Dict[str, str] = {
+            "asset": "Stocks", "source": PRICE_SOURCES[0],
+        }
 
         self.calculate_grid_space_x(price_data_object)
         self._base_chart_width = self.chart_grid_space_x
@@ -384,7 +429,7 @@ class PyTradeViz:
         self.initialize_no_data_label(tk)
         self.initialize_ticker_label(tk)
 
-        # set up scrollbars
+        # set up scrollbars and toolbox
         self.initialize_scrollbars(ttk, tk)
         self.initialize_dark_mode_button(ttk)
         self.initialize_select_mode_button(ttk, tk)
@@ -446,6 +491,9 @@ class PyTradeViz:
         self.menu_bar.add_cascade(label="Strategies", menu=self.initialize_strategies_menu(tk))
         self.menu_bar.add_command(label="Data", command=lambda: self.open_data_window(tk))
         self.menu_bar.add_command(label="Reset", command=lambda: self.open_reset_window(tk))
+        # self.menu_bar.add_command(label="Update Price", command=lambda: self.update_price_data(tk))
+        # Added last, so that it is the item at the right end of the bar.
+        self.initialize_wifi_item(tk)
         self.window.configure(menu=self.menu_bar)
         # Attaching the bar resets its cursor, so the pointing hand is set afterwards. Tk passes
         # it on to the copy of the bar that it draws along the top of the window.
@@ -455,9 +503,258 @@ class PyTradeViz:
         file_menu = tk.Menu(self.menu_bar, tearoff=0)
         file_menu.add_command(label="Open Data File", command=self.open_data_file)
         file_menu.add_command(label="Close Data File", command=self.close_data_file)
+        file_menu.add_command(
+            label="Price Update Settings", command=lambda: self.open_price_update_settings_window(tk))
         file_menu.add_command(label="About", command=lambda: self.open_about_window(tk))
         file_menu.add_command(label="Exit", command=self.window.destroy)
         return file_menu
+
+    def initialize_strategies_menu(self, tk: ModuleType) -> Any:
+        strategies_menu = tk.Menu(self.menu_bar, tearoff=0)
+        strategies_menu.add_command(
+            label="Positional", command=lambda: self.open_positional_window(tk),
+        )
+        strategies_menu.add_command(
+            label="Indicator Based", command=lambda: self.open_indicator_based_window(tk),
+        )
+        return strategies_menu
+
+    def initialize_wifi_item(self, tk: ModuleType) -> None:
+        # Tk cannot set an item at the right end of a menu bar, so a blank item that cannot be
+        # chosen comes before the wifi item. It is widened until the wifi item reaches the end
+        # of the bar: see stretch_menu_spacer.
+        self.menu_spacer = tk.PhotoImage(master=self.window, width=1, height=1)
+        self.menu_bar.add_command(image=self.menu_spacer, state="disabled")
+        # The icon is as tall as a line of the bar's text, because Tk sets a shorter item at
+        # the bottom of the bar. Black in both themes, matching the other button icons.
+        menu_font = tkfont.Font(root=self.window, font=self.menu_bar.cget("font"))
+        self.wifi_icon = self.make_wifi_icon(tk, self.light_theme["ink"], menu_font.metrics("linespace"))
+        # The same symbol in blue, for the time that a price update is running.
+        self.wifi_busy_icon = self.make_wifi_icon(
+            tk, self.sma_colors["Blue"], menu_font.metrics("linespace"))
+        self.menu_bar.add_command(image=self.wifi_icon, command=self.on_wifi_click)
+        self.update_wifi_item()
+        # Only on X11 does Tk lay the bar out itself, and tell where its items are. The window
+        # reports its first size before event_bindings is reached, so this is bound here.
+        if self.window.tk.call("tk", "windowingsystem") == "x11":
+            self.window.bind("<Configure>", self.stretch_menu_spacer)
+    
+    def initialize_window_bar(self, ttk: ModuleType) -> None:
+        # Holds a button for each minimized window, at the top left of the row of the tabs. It
+        # is made before the tabs, which stay on top of it when the buttons fill the row.
+        self.window_bar = ttk.Frame(self.window)
+
+    def initialize_timeframe_bar(self, ttk: ModuleType) -> None:
+        # Its own grid row above the chart, right-aligned so the tabs sit at the top right.
+        self.timeframe_bar = ttk.Frame(self.window)
+        self.timeframe_buttons: Dict[str, Any] = {}
+        for column, label in enumerate(TIMEFRAMES):
+            button = ttk.Button(
+                self.timeframe_bar, text=label, width=0,
+                command=lambda label=label: self.select_timeframe(label),
+            )
+            button.grid(row=0, column=column, sticky="nse", padx=(4, 0) if column else 0)
+            self.timeframe_buttons[label] = button
+        self.update_timeframe_buttons()
+        
+    def initialize_no_data_label(self, tk: ModuleType) -> None:
+        theme = self.get_theme()
+        self.no_data_label = tk.Label(
+            self.frame_canvas, text="No price data is loaded",
+            bg=theme["canvas"], fg=theme["ink"], padx=24, pady=12, relief="solid", bd=1,
+        )
+
+    def initialize_ticker_label(self, tk: ModuleType) -> None:
+        theme = self.get_theme()
+        self.ticker_label = tk.Label(
+            self.frame_canvas, bg=theme["canvas"], fg=theme["ink"], padx=8, pady=4,
+        )
+        
+    def initialize_indicators_menu(self, tk: ModuleType) -> Any:
+        indicators_menu = tk.Menu(self.menu_bar, tearoff=0)
+        moving_averages_menu = tk.Menu(indicators_menu, tearoff=0)
+        for name in ("Exponential", "Simple"):
+            moving_averages_menu.add_command(
+                label=name, command=lambda name=name: self.open_moving_average_window(tk, name),
+            )
+        indicators_menu.add_cascade(label="Moving Averages", menu=moving_averages_menu)
+        for mode in INDICATOR_MODES:
+            indicators_menu.add_command(
+                label=INDICATOR_TITLES[mode],
+                command=lambda mode=mode: self.open_indicator_settings_window(tk, mode),
+            )
+        indicators_menu.add_command(
+            label="Bollinger", command=lambda: self.open_bollinger_window(tk),
+        )
+        indicators_menu.add_command(
+            label="Trend Identification", command=lambda: self.open_trend_window(tk),
+        )
+        indicators_menu.add_command(
+            label="Support and Resistance", command=lambda: self.open_levels_window(tk),
+        )
+        return indicators_menu
+    
+    def initialize_charts(self, price_data: Optional[List[List[Any]]] = None) -> None:
+
+        ink = self.get_theme()["ink"]
+        grid = self.get_theme()["grid"]
+        for i in range(0, self.chart_grid_space_x, self.chart_grid_divider_v):
+            #render vertical lines
+            self.canvas_date.create_line(i, 0, i, 50, dash=(5, 5), fill=grid, tags=("grid",))
+            self.canvas.create_line(i, 0, i, self.chart_grid_space_y, dash=(5, 5), fill=grid, tags=("grid",))
+            self.canvas_indicators.create_line(i, 0, i, 100, dash=(5, 5), fill=grid, tags=("grid",))
+
+        
+        self.incrementer = (
+            (self.price_upper - self.price_lower)
+            * self.chart_grid_divider_h / self.chart_grid_space_y
+        )
+        price_level = self.price_upper
+
+        for i in range(0, self.chart_grid_space_y, self.chart_grid_divider_h):
+            #render horizontal lines 
+            self.canvas.create_line(
+                0, i, self.chart_grid_space_x, i, dash=(5, 5), fill=grid,
+                tags=("horizontal_grid", "grid")
+            )
+            self.canvas_price.create_line(0, i, 100, i, dash=(5, 5), fill=grid, tags=("grid",))
+            if self.price_data:
+                #render price levels
+                plrender="{:.2f}".format(price_level)
+                self.canvas_price.create_text(
+                    50, i, text=plrender, anchor="n" if i == 0 else "center",
+                    fill=ink, tags=("price_label", "ink")
+                )
+            price_level-=self.incrementer
+
+        self.draw_indicator_levels()
+
+    def initialize_canvases(self, tk: ModuleType) -> None:
+        self.canvas= tk.Canvas(self.frame_canvas, width=self.canvas_width, height=self.canvas_height)
+        self.canvas_price= tk.Canvas(self.frame_canvas_price, width=100, height=500)
+        self.canvas_date = tk.Canvas(self.frame_canvas_date, width=self.canvas_width, height=50)
+        self.canvas_indicators= tk.Canvas(self.frame_canvas_indicators, width=self.canvas_width, height=100)
+
+    def initialize_scrollbars(self, ttk: ModuleType, tk: ModuleType) -> None:
+        self.scrollbar_horizontal = ttk.Scrollbar(
+            self.bottom_bar, orient=tk.HORIZONTAL, command=self.scroll_xview
+        )
+        self.scrollbar_vertical = ttk.Scrollbar(
+            self.window, orient=tk.VERTICAL, command=self.scroll_yview
+        )
+        # The two load buttons share one grid cell, so ">>>" sits beside ">".
+        self.load_frame = ttk.Frame(self.window)
+        self.load_more_button = ttk.Button(
+            self.load_frame, text=">", width=1, command=self.load_more_data
+        )
+        self.load_all_button = ttk.Button(
+            self.load_frame, text=">|", width=3, command=self.load_all_data
+        )
+        self.load_frame.grid_rowconfigure(0, weight=1)
+        self.load_more_button.grid(row=0, column=0, sticky="nsew")
+        self.load_all_button.grid(row=0, column=1, sticky="nsew")
+        self.update_load_more_button()
+
+    def initialize_frames(self, ttk: ModuleType) -> None:
+        self.frame_canvas = ttk.Frame(self.window, width=self.canvas_width, height=self.canvas_height)
+        self.frame_canvas_indicators = ttk.Frame(self.window, width=self.canvas_width, height=100)
+        self.frame_canvas_price = ttk.Frame(self.window, width=100, height=500)
+        self.frame_canvas_date = ttk.Frame(self.window, width=self.canvas_width, height=50)
+        # Holds the horizontal scrollbar and toolbox so neither widens the price column.
+        self.bottom_bar = ttk.Frame(self.window)
+
+    def initialize_dark_mode_button(self, ttk: ModuleType) -> None:
+        # Shares a grid cell with the draw button so the two sit side by side.
+        self.theme_button_frame = ttk.Frame(self.window)
+        self.dark_mode_button = ttk.Button(
+            self.theme_button_frame, text="☀" if self.dark_mode else "☾", width=1,
+            command=self.toggle_dark_mode,
+        )
+        self.dark_mode_button.grid(row=0, column=0, sticky="nsw")
+
+    def initialize_select_mode_button(self, ttk: ModuleType, tk: ModuleType) -> None:
+        # Black in both themes, matching the other button icons.
+        self.select_icon = self.make_candle_group_icon(tk, self.light_theme["ink"])
+        self.mode_button_frame = ttk.Frame(self.bottom_bar)
+        self.select_button = ttk.Button(
+            self.mode_button_frame, image=self.select_icon,
+            command=self.toggle_selection_mode,
+        )
+        self.select_button.grid(row=0, column=0, sticky="nsw")
+        # width=0 sizes the button to its text; the ttk default minimum is about 9 characters.
+        self.roi_button = ttk.Button(
+            self.mode_button_frame, text="ROI", width=0, command=self.toggle_roi_mode,
+        )
+        self.roi_button.grid(row=0, column=1, sticky="nsw", padx=(4, 0))
+        self.export_button = ttk.Button(
+            self.mode_button_frame, text="{</>}", width=0, command=self.toggle_export_mode,
+        )
+        self.export_button.grid(row=0, column=2, sticky="nsw", padx=(4, 0))
+        self.sr_button = ttk.Button(
+            self.mode_button_frame, text="S-R", width=0, command=self.toggle_sr_mode,
+        )
+        self.sr_button.grid(row=0, column=3, sticky="nsw", padx=(4, 0))
+        
+    def initialize_draw_button(self, ttk: ModuleType, tk: ModuleType) -> None:
+        # Black in both themes, matching the other button icons.
+        self.draw_icon = self.make_pencil_icon(tk, self.light_theme["ink"])
+        self.draw_button = ttk.Button(
+            self.theme_button_frame, image=self.draw_icon, command=self.toggle_draw_mode,
+        )
+        self.draw_button.grid(row=0, column=1, sticky="nsw", padx=(4, 0))
+
+    def initialize_fib_button(self, ttk: ModuleType) -> None:
+        # Enters draw mode with the Fib tool selected. Sits right of the draw button.
+        self.fib_button = ttk.Button(
+            self.theme_button_frame, text="FIB", width=3, command=self.toggle_fib_mode,
+        )
+        self.fib_button.grid(row=0, column=2, sticky="nsw", padx=(2, 0))
+
+    def initialize_select_mode_label(self, tk: ModuleType) -> None:
+        theme = self.get_theme()
+        self.select_mode_label = tk.Label(
+            self.frame_canvas, text="select mode enabled", justify="left",
+            anchor="w", bg=theme["canvas"], fg=theme["ink"], relief="solid",
+            bd=1, padx=6, pady=4,
+        )
+        self.select_mode_label.place_forget()
+        # Sit just below the OHLC box, which always has the same height.
+        self.candle_info_label.configure(text="x\nO: 0\nH: 0\nL: 0\nC: 0")
+        self.candle_info_label.update_idletasks()
+        self.select_label_y = 8 + self.candle_info_label.winfo_reqheight() + 8
+
+    def initialize_candle_info(self, tk: ModuleType) -> None:
+        self.candle_info_label = tk.Label(
+            self.frame_canvas, justify="left", anchor="w",
+            bg=self.get_theme()["canvas"], fg=self.get_theme()["ink"],
+            relief="solid", bd=1, padx=6, pady=4,
+        )
+        self.candle_info_label.place_forget()
+        self.roi_panel = tk.Frame(
+            self.frame_canvas, relief="solid", bd=1, padx=6, pady=4,
+            bg=self.get_theme()["canvas"],
+        )
+        self.roi_header_label = tk.Label(self.roi_panel, anchor="w")
+        self.roi_header_label.grid(row=0, column=0, columnspan=2, sticky="w")
+        self.roi_row_labels = []
+        for _ in itertools.product(self.roi_price_fields, repeat=2):
+            name_label = tk.Label(self.roi_panel, anchor="w")
+            value_label = tk.Label(self.roi_panel, anchor="e")
+            name_label.grid(row=len(self.roi_row_labels) + 1, column=0, sticky="w")
+            value_label.grid(row=len(self.roi_row_labels) + 1, column=1, sticky="e")
+            self.roi_row_labels.append((name_label, value_label))
+        self.roi_panel.place_forget()
+        self.render_roi_panel()
+
+    def initialize_trend_toggle(self, tk: ModuleType) -> None:
+        # A widget rather than a canvas item: it is placed in window coordinates,
+        # so it stays fixed on screen while the chart scrolls.
+        self.trend_toggle_label = tk.Label(
+            self.frame_canvas, text=TREND_TOGGLE_LABEL, relief="solid", bd=1,
+            padx=INDICATOR_TOGGLE_PADDING, cursor=POINTING_HAND,
+        )
+        self.trend_toggle_label.bind("<Button-1>", lambda _event: self.toggle_trend())
+        self.trend_toggle_label.place_forget()
 
     # Data file handling methods
     def open_data_file(self) -> None:
@@ -488,8 +785,11 @@ class PyTradeViz:
         for window in list(self._trade_lists):
             window.destroy()
         self.reset_interaction_state()
+        # A price update that is running reads the prices for the file that is replaced.
+        self.cancel_price_update()
         self._daily_rows = rows
         self.data_source = data_source
+        self.update_wifi_item()
         self.active_timeframe = DAILY
         # Every tab belongs to the loaded data, so the tab memories start over with the file.
         self._tab_states = {}
@@ -691,30 +991,12 @@ class PyTradeViz:
         self.zoom_level = zoom_level
         self.candle_height_scale = candle_height_scale
 
-    def initialize_window_bar(self, ttk: ModuleType) -> None:
-        # Holds a button for each minimized window, at the top left of the row of the tabs. It
-        # is made before the tabs, which stay on top of it when the buttons fill the row.
-        self.window_bar = ttk.Frame(self.window)
-
     def update_window_bar(self) -> None:
         if self.minimized:
             # Placed instead of gridded, so that a long row of buttons cannot widen the chart.
             self.window_bar.place(x=0, y=2)
         else:
             self.window_bar.place_forget()
-
-    def initialize_timeframe_bar(self, ttk: ModuleType) -> None:
-        # Its own grid row above the chart, right-aligned so the tabs sit at the top right.
-        self.timeframe_bar = ttk.Frame(self.window)
-        self.timeframe_buttons: Dict[str, Any] = {}
-        for column, label in enumerate(TIMEFRAMES):
-            button = ttk.Button(
-                self.timeframe_bar, text=label, width=0,
-                command=lambda label=label: self.select_timeframe(label),
-            )
-            button.grid(row=0, column=column, sticky="nse", padx=(4, 0) if column else 0)
-            self.timeframe_buttons[label] = button
-        self.update_timeframe_buttons()
 
     def update_timeframe_buttons(self) -> None:
         has_data = bool(self._daily_rows)
@@ -741,25 +1023,12 @@ class PyTradeViz:
         self.candle_info_label.place_forget()
         self.roi_panel.place_forget()
 
-    def initialize_no_data_label(self, tk: ModuleType) -> None:
-        theme = self.get_theme()
-        self.no_data_label = tk.Label(
-            self.frame_canvas, text="No price data is loaded",
-            bg=theme["canvas"], fg=theme["ink"], padx=24, pady=12, relief="solid", bd=1,
-        )
-
     def update_no_data_label(self) -> None:
         if self.price_data:
             self.no_data_label.place_forget()
         else:
             self.no_data_label.place(relx=0.5, rely=0.5, anchor="center")
             self.no_data_label.lift()
-
-    def initialize_ticker_label(self, tk: ModuleType) -> None:
-        theme = self.get_theme()
-        self.ticker_label = tk.Label(
-            self.frame_canvas, bg=theme["canvas"], fg=theme["ink"], padx=8, pady=4,
-        )
 
     def update_ticker_label(self) -> None:
         """Show the ticker and the close of the last candle loaded, at the top left."""
@@ -813,15 +1082,101 @@ class PyTradeViz:
         tk.Label(window, text=about_text, justify="left", padx=16, pady=12).pack()
         tk.Button(window, text="OK", width=8, command=window.destroy).pack(pady=(0, 12))
 
-    def initialize_strategies_menu(self, tk: ModuleType) -> Any:
-        strategies_menu = tk.Menu(self.menu_bar, tearoff=0)
-        strategies_menu.add_command(
-            label="Positional", command=lambda: self.open_positional_window(tk),
+    def open_price_update_settings_window(self, tk: ModuleType) -> None:
+        window = self.open_modal_window(tk, "Price Update Settings", minimizable=False)
+        # The choices are staged in these variables and only kept by the Apply button.
+        staged: Dict[str, Any] = {
+            key: tk.StringVar(window, value=value) for key, value in self.price_update_settings.items()
+        }
+        settings = tk.Frame(window)
+        settings.pack(fill="x", padx=12, pady=(12, 0))
+        tk.Label(settings, text="Update:").grid(row=0, column=0, sticky="w", pady=2)
+        for column, asset in enumerate(PRICE_UPDATE_ASSETS, start=1):
+            tk.Radiobutton(settings, text=asset, value=asset, variable=staged["asset"]).grid(
+                row=0, column=column, sticky="w", pady=2)
+        tk.Label(settings, text="Price source:").grid(row=1, column=0, sticky="w", pady=2)
+        # A drop-down selects its text when a choice is made. As in the rows of a strategy's
+        # rules, the selection is kept from other programs and cleared after the choice.
+        source_box = ttk.Combobox(
+            settings, values=PRICE_SOURCES, textvariable=staged["source"], state="readonly",
+            width=14, exportselection=False)
+        source_box.grid(
+            row=1, column=1, columnspan=len(PRICE_UPDATE_ASSETS), sticky="w", padx=(4, 0), pady=2)
+        source_box.bind("<<ComboboxSelected>>", lambda _event: source_box.selection_clear())
+
+        buttons = tk.Frame(window)
+        buttons.pack(fill="x", padx=12, pady=12)
+        tk.Button(buttons, text="Cancel", width=8, command=window.destroy).pack(side="left")
+        tk.Button(
+            buttons, text="Apply", width=8,
+            command=lambda: self.apply_price_update_settings(window, staged),
+        ).pack(side="left", padx=(8, 0))
+
+    def apply_price_update_settings(self, window: Any, staged: Dict[str, Any]) -> None:
+        self.price_update_settings = {key: variable.get() for key, variable in staged.items()}
+        # Nothing on the chart shows the choices, so the window closing is what tells that they
+        # were kept.
+        window.destroy()
+
+    def on_wifi_click(self) -> None:
+        # Called when the wifi item of the menu bar is clicked. Starts a price update for the
+        # open data file, unless one is running already.
+        if self.data_source is None or self._price_update is not None:
+            return
+        ticker = price_source_ticker(self.data_source.ticker, self.price_update_settings["asset"])
+        # For a file without a ticker the price updater says so, and starts no run.
+        future = PriceUpdater().run(ticker, self.window)
+        if future is None:
+            return
+        self._price_update = future
+        self.update_wifi_item()
+        self.check_price_update()
+
+    def check_price_update(self) -> None:
+        """Look whether the price update has ended, and add the prices it read to the data file."""
+        future = self._price_update
+        if future is None:
+            return
+        if not future.done():
+            # The run is on a thread of its own, where Tk is not to be used, so the window asks.
+            self._price_update_check = self.window.after(
+                PRICE_UPDATE_CHECK_MS, self.check_price_update)
+            return
+        self._price_update = None
+        self._price_update_check = ""
+        self.update_wifi_item()
+        if future.cancelled():
+            return
+        error = future.exception()
+        if error is None:
+            try:
+                self.data_source.append_records(future.result())
+            except (csv.Error, OSError, ValueError) as exc:
+                error = exc
+        if error is not None:
+            messagebox.showerror("Unable to update prices", str(error), parent=self.window)
+        # The days that were added are the next that the load buttons show.
+        self.update_load_more_button()
+
+    def cancel_price_update(self) -> None:
+        """End the price update that is running, if one is, and leave what it read unused."""
+        if self._price_update is None:
+            return
+        # The price updater ends a run that is cancelled, and closes its browser.
+        self._price_update.cancel()
+        self._price_update = None
+        if self._price_update_check:
+            self.window.after_cancel(self._price_update_check)
+            self._price_update_check = ""
+
+    def update_wifi_item(self) -> None:
+        """Show the wifi item in blue while a price update is running, and let it be chosen
+        only while a data file is open."""
+        self.menu_bar.entryconfigure(
+            self.menu_bar.index("end"),
+            image=self.wifi_icon if self._price_update is None else self.wifi_busy_icon,
+            state="disabled" if self.data_source is None else "normal",
         )
-        strategies_menu.add_command(
-            label="Indicator Based", command=lambda: self.open_indicator_based_window(tk),
-        )
-        return strategies_menu
 
     def open_positional_window(self, tk: ModuleType) -> None:
         window = self.open_modal_window(tk, "Positional Strategy")
@@ -1480,30 +1835,6 @@ class PyTradeViz:
         record["rsi_ob"] = rsi_crosses_level(previous_rsi, record["rsi"], rsi_settings["overbought"])
         return record
 
-    def initialize_indicators_menu(self, tk: ModuleType) -> Any:
-        indicators_menu = tk.Menu(self.menu_bar, tearoff=0)
-        moving_averages_menu = tk.Menu(indicators_menu, tearoff=0)
-        for name in ("Exponential", "Simple"):
-            moving_averages_menu.add_command(
-                label=name, command=lambda name=name: self.open_moving_average_window(tk, name),
-            )
-        indicators_menu.add_cascade(label="Moving Averages", menu=moving_averages_menu)
-        for mode in INDICATOR_MODES:
-            indicators_menu.add_command(
-                label=INDICATOR_TITLES[mode],
-                command=lambda mode=mode: self.open_indicator_settings_window(tk, mode),
-            )
-        indicators_menu.add_command(
-            label="Bollinger", command=lambda: self.open_bollinger_window(tk),
-        )
-        indicators_menu.add_command(
-            label="Trend Identification", command=lambda: self.open_trend_window(tk),
-        )
-        indicators_menu.add_command(
-            label="Support and Resistance", command=lambda: self.open_levels_window(tk),
-        )
-        return indicators_menu
-
     def open_moving_average_window(self, tk: ModuleType, name: str) -> None:
         window = self.open_modal_window(tk, name)
         if window is not None and name == "Simple":
@@ -2065,74 +2396,6 @@ class PyTradeViz:
         if other is not None and self.stack_root(window) in self.minimized:
             self.restore_windows(other)
 
-    def initialize_charts(self, price_data: Optional[List[List[Any]]] = None) -> None:
-
-        ink = self.get_theme()["ink"]
-        grid = self.get_theme()["grid"]
-        for i in range(0, self.chart_grid_space_x, self.chart_grid_divider_v):
-            #render vertical lines
-            self.canvas_date.create_line(i, 0, i, 50, dash=(5, 5), fill=grid, tags=("grid",))
-            self.canvas.create_line(i, 0, i, self.chart_grid_space_y, dash=(5, 5), fill=grid, tags=("grid",))
-            self.canvas_indicators.create_line(i, 0, i, 100, dash=(5, 5), fill=grid, tags=("grid",))
-
-        
-        self.incrementer = (
-            (self.price_upper - self.price_lower)
-            * self.chart_grid_divider_h / self.chart_grid_space_y
-        )
-        price_level = self.price_upper
-
-        for i in range(0, self.chart_grid_space_y, self.chart_grid_divider_h):
-            #render horizontal lines 
-            self.canvas.create_line(
-                0, i, self.chart_grid_space_x, i, dash=(5, 5), fill=grid,
-                tags=("horizontal_grid", "grid")
-            )
-            self.canvas_price.create_line(0, i, 100, i, dash=(5, 5), fill=grid, tags=("grid",))
-            if self.price_data:
-                #render price levels
-                plrender="{:.2f}".format(price_level)
-                self.canvas_price.create_text(
-                    50, i, text=plrender, anchor="n" if i == 0 else "center",
-                    fill=ink, tags=("price_label", "ink")
-                )
-            price_level-=self.incrementer
-
-        self.draw_indicator_levels()
-        
-    def initialize_canvases(self, tk: ModuleType) -> None:
-        self.canvas= tk.Canvas(self.frame_canvas, width=self.canvas_width, height=self.canvas_height)
-        self.canvas_price= tk.Canvas(self.frame_canvas_price, width=100, height=500)
-        self.canvas_date = tk.Canvas(self.frame_canvas_date, width=self.canvas_width, height=50)
-        self.canvas_indicators= tk.Canvas(self.frame_canvas_indicators, width=self.canvas_width, height=100)
-
-    def initialize_scrollbars(self, ttk: ModuleType, tk: ModuleType) -> None:
-        self.scrollbar_horizontal = ttk.Scrollbar(
-            self.bottom_bar, orient=tk.HORIZONTAL, command=self.scroll_xview
-        )
-        self.scrollbar_vertical = ttk.Scrollbar(
-            self.window, orient=tk.VERTICAL, command=self.scroll_yview
-        )
-        # The two load buttons share one grid cell, so ">>>" sits beside ">".
-        self.load_frame = ttk.Frame(self.window)
-        self.load_more_button = ttk.Button(
-            self.load_frame, text=">", width=1, command=self.load_more_data
-        )
-        self.load_all_button = ttk.Button(
-            self.load_frame, text=">|", width=3, command=self.load_all_data
-        )
-        self.load_frame.grid_rowconfigure(0, weight=1)
-        self.load_more_button.grid(row=0, column=0, sticky="nsew")
-        self.load_all_button.grid(row=0, column=1, sticky="nsew")
-        self.update_load_more_button()
-
-    def initialize_frames(self, ttk: ModuleType) -> None:
-        self.frame_canvas = ttk.Frame(self.window, width=self.canvas_width, height=self.canvas_height)
-        self.frame_canvas_indicators = ttk.Frame(self.window, width=self.canvas_width, height=100)
-        self.frame_canvas_price = ttk.Frame(self.window, width=100, height=500)
-        self.frame_canvas_date = ttk.Frame(self.window, width=self.canvas_width, height=50)
-        # Holds the horizontal scrollbar and toolbox so neither widens the price column.
-        self.bottom_bar = ttk.Frame(self.window)
 
     def configure_all_canvas(self) -> None:
         self.canvas.configure(background=self.get_theme()["canvas"])
@@ -2432,40 +2695,51 @@ class PyTradeViz:
     def get_window(self) -> tk.Tk:
         return self.window
 
+    def close_on_interrupt(self) -> None:
+        """Close the main window when the program is told to end: by Ctrl+C in its terminal, by
+        a kill, or by that terminal being closed. Called once, on the main thread.
+
+        Tk passes a signal on to Python only after its next event, and an error raised while Tk
+        calls a function of the program is reported and then dropped. So a signal is only noted
+        when it arrives, and the window looks for a note several times a second. The program
+        then ends as it does by the close button of the window, and what is left to do at its
+        end is done: the price updater closes the browser of a run that is still going.
+        """
+        received: List[int] = []
+        previous: Dict[int, Any] = {}
+        check_id = ""
+
+        def note(number: int, _frame: Any) -> None:
+            received.append(number)
+
+        def check() -> None:
+            nonlocal check_id
+            if received:
+                check_id = ""
+                self.window.destroy()
+            else:
+                check_id = self.window.after(END_SIGNAL_CHECK_MS, check)
+
+        def stop(event: Any) -> None:
+            # What is inside the main window reports its end here too.
+            if event.widget is not self.window:
+                return
+            if check_id:
+                self.window.after_cancel(check_id)
+            # From here on the signals do what they did before: nothing reads the notes now.
+            for number, handler in previous.items():
+                signal.signal(number, handler)
+
+        for name in END_SIGNALS:
+            number = getattr(signal, name, None)
+            # A signal that the program was started to ignore stays ignored, as under nohup.
+            if number is not None and signal.getsignal(number) not in (signal.SIG_IGN, None):
+                previous[number] = signal.signal(number, note)
+        self.window.bind("<Destroy>", stop, add="+")
+        check()
+
     def get_theme(self) -> Dict[str, str]:
         return self.dark_theme if self.dark_mode else self.light_theme
-
-    def initialize_dark_mode_button(self, ttk: ModuleType) -> None:
-        # Shares a grid cell with the draw button so the two sit side by side.
-        self.theme_button_frame = ttk.Frame(self.window)
-        self.dark_mode_button = ttk.Button(
-            self.theme_button_frame, text="☀" if self.dark_mode else "☾", width=1,
-            command=self.toggle_dark_mode,
-        )
-        self.dark_mode_button.grid(row=0, column=0, sticky="nsw")
-
-    def initialize_select_mode_button(self, ttk: ModuleType, tk: ModuleType) -> None:
-        # Black in both themes, matching the other button icons.
-        self.select_icon = self.make_candle_group_icon(tk, self.light_theme["ink"])
-        self.mode_button_frame = ttk.Frame(self.bottom_bar)
-        self.select_button = ttk.Button(
-            self.mode_button_frame, image=self.select_icon,
-            command=self.toggle_selection_mode,
-        )
-        self.select_button.grid(row=0, column=0, sticky="nsw")
-        # width=0 sizes the button to its text; the ttk default minimum is about 9 characters.
-        self.roi_button = ttk.Button(
-            self.mode_button_frame, text="ROI", width=0, command=self.toggle_roi_mode,
-        )
-        self.roi_button.grid(row=0, column=1, sticky="nsw", padx=(4, 0))
-        self.export_button = ttk.Button(
-            self.mode_button_frame, text="{</>}", width=0, command=self.toggle_export_mode,
-        )
-        self.export_button.grid(row=0, column=2, sticky="nsw", padx=(4, 0))
-        self.sr_button = ttk.Button(
-            self.mode_button_frame, text="S-R", width=0, command=self.toggle_sr_mode,
-        )
-        self.sr_button.grid(row=0, column=3, sticky="nsw", padx=(4, 0))
 
     def make_candle_group_icon(self, tk: ModuleType, ink: str) -> Any:
         icon = tk.PhotoImage(master=self.window, width=18, height=18)
@@ -2497,33 +2771,26 @@ class PyTradeViz:
                     icon.put(ink, to=(x, y, x + 1, y + 1))
         return icon
 
-    def initialize_draw_button(self, ttk: ModuleType, tk: ModuleType) -> None:
-        # Black in both themes, matching the other button icons.
-        self.draw_icon = self.make_pencil_icon(tk, self.light_theme["ink"])
-        self.draw_button = ttk.Button(
-            self.theme_button_frame, image=self.draw_icon, command=self.toggle_draw_mode,
-        )
-        self.draw_button.grid(row=0, column=1, sticky="nsw", padx=(4, 0))
-
-    def initialize_fib_button(self, ttk: ModuleType) -> None:
-        # Enters draw mode with the Fib tool selected. Sits right of the draw button.
-        self.fib_button = ttk.Button(
-            self.theme_button_frame, text="FIB", width=3, command=self.toggle_fib_mode,
-        )
-        self.fib_button.grid(row=0, column=2, sticky="nsw", padx=(2, 0))
-
-    def initialize_select_mode_label(self, tk: ModuleType) -> None:
-        theme = self.get_theme()
-        self.select_mode_label = tk.Label(
-            self.frame_canvas, text="select mode enabled", justify="left",
-            anchor="w", bg=theme["canvas"], fg=theme["ink"], relief="solid",
-            bd=1, padx=6, pady=4,
-        )
-        self.select_mode_label.place_forget()
-        # Sit just below the OHLC box, which always has the same height.
-        self.candle_info_label.configure(text="x\nO: 0\nH: 0\nL: 0\nC: 0")
-        self.candle_info_label.update_idletasks()
-        self.select_label_y = 8 + self.candle_info_label.winfo_reqheight() + 8
+    def make_wifi_icon(self, tk: ModuleType, ink: str, height: int) -> Any:
+        # A dot under three arcs, 20 wide and 15 tall, in the middle of an icon of the height.
+        icon = tk.PhotoImage(master=self.window, width=20, height=max(15, height))
+        top = (icon.height() - 15) // 2
+        for x in range(20):
+            for y in range(15):
+                # From the middle of the dot, which is at the bottom of the picture.
+                across, up = x - 9.5, 12.5 - y
+                distance = math.hypot(across, up)
+                if distance <= 1.6:
+                    # Dot.
+                    pixel = True
+                elif up > 0 and abs(across) <= up * math.tan(math.radians(48)):
+                    # Arcs two pixels thick and two apart, within a fan that opens upward.
+                    pixel = 3 <= distance < 13 and (distance - 3) % 4 < 2
+                else:
+                    pixel = False
+                if pixel:
+                    icon.put(ink, to=(x, top + y, x + 1, top + y + 1))
+        return icon
 
     def toggle_selection_mode(self) -> None:
         self.selection_mode = not self.selection_mode
@@ -2876,29 +3143,6 @@ class PyTradeViz:
             self.update_hover_cursor(event)
         else:
             widget.configure(cursor="")
-
-    def initialize_candle_info(self, tk: ModuleType) -> None:
-        self.candle_info_label = tk.Label(
-            self.frame_canvas, justify="left", anchor="w",
-            bg=self.get_theme()["canvas"], fg=self.get_theme()["ink"],
-            relief="solid", bd=1, padx=6, pady=4,
-        )
-        self.candle_info_label.place_forget()
-        self.roi_panel = tk.Frame(
-            self.frame_canvas, relief="solid", bd=1, padx=6, pady=4,
-            bg=self.get_theme()["canvas"],
-        )
-        self.roi_header_label = tk.Label(self.roi_panel, anchor="w")
-        self.roi_header_label.grid(row=0, column=0, columnspan=2, sticky="w")
-        self.roi_row_labels = []
-        for _ in itertools.product(self.roi_price_fields, repeat=2):
-            name_label = tk.Label(self.roi_panel, anchor="w")
-            value_label = tk.Label(self.roi_panel, anchor="e")
-            name_label.grid(row=len(self.roi_row_labels) + 1, column=0, sticky="w")
-            value_label.grid(row=len(self.roi_row_labels) + 1, column=1, sticky="e")
-            self.roi_row_labels.append((name_label, value_label))
-        self.roi_panel.place_forget()
-        self.render_roi_panel()
 
     def candle_index_at(self, x: float, y: float, tolerance: int = 4) -> Optional[int]:
         for item in self.canvas.find_overlapping(
@@ -3300,16 +3544,6 @@ class PyTradeViz:
         # The shading goes beneath the candles, grid and other overlays.
         if self._trend_items:
             self.canvas.tag_lower("trend")
-
-    def initialize_trend_toggle(self, tk: ModuleType) -> None:
-        # A widget rather than a canvas item: it is placed in window coordinates,
-        # so it stays fixed on screen while the chart scrolls.
-        self.trend_toggle_label = tk.Label(
-            self.frame_canvas, text=TREND_TOGGLE_LABEL, relief="solid", bd=1,
-            padx=INDICATOR_TOGGLE_PADDING, cursor=POINTING_HAND,
-        )
-        self.trend_toggle_label.bind("<Button-1>", lambda _event: self.toggle_trend())
-        self.trend_toggle_label.place_forget()
 
     def draw_trend_toggle(self) -> None:
         label = self.trend_toggle_label
@@ -4187,6 +4421,40 @@ class PyTradeViz:
             canvas.bind("<Shift-Button-5>", self.scale_candle_height)
             canvas.bind("<Motion>", self.track_crosshair)
             canvas.bind("<Leave>", self.hide_crosshair)
+
+    def menu_bar_copy(self) -> str:
+        """The Tk name of the copy of the menu bar that Tk draws along the top of the window."""
+        call = self.window.tk.call
+        return next(
+            name for name in self.window.tk.splitlist(call("winfo", "children", self.window))
+            if call("winfo", "class", name) == "Menu" and str(call(name, "cget", "-type")) == "menubar"
+        )
+
+    def stretch_menu_spacer(self, event: tk.Event) -> None:
+        """Widen the blank item of the menu bar until the wifi item ends at the bar's right edge."""
+        # The widgets inside the window report their resizes to it as well.
+        if event.widget is not self.window:
+            return
+        call = self.window.tk.call
+        bar = self.menu_bar_copy()
+        # The window also reports that it was moved or made taller, which leaves the bar as it is.
+        width = int(call("winfo", "width", bar))
+        if width == self._menu_bar_width:
+            return
+        self._menu_bar_width = width
+        wifi = self.menu_bar.index("end")
+        # The items are measured with the blank one at its narrowest. Tk lays the bar out again
+        # when it is asked where an item is, and does not draw it until this is done.
+        self.menu_spacer.configure(width=1)
+        left, blank_x, wifi_x = (int(call(bar, "xposition", index)) for index in (0, wifi - 1, wifi))
+        # Tk wraps a bar that is too narrow for its items, and the wifi item starts a new row.
+        if wifi_x <= blank_x:
+            return
+        # An item is wider than its picture by the same amount for both pictures.
+        right = wifi_x + self.wifi_icon.width() + (wifi_x - blank_x - 1)
+        # The wifi item ends as far from the right edge of the bar as the first item starts from
+        # the left edge.
+        self.menu_spacer.configure(width=1 + width - left - right)
 
     def resize_chart(self, event: tk.Event) -> None:
         self.fit_chart_to_canvas(event.width, event.height)

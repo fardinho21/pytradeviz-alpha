@@ -64,7 +64,8 @@ class ResetTests(unittest.TestCase):
     def test_the_menu_bar_has_a_reset_entry_after_data(self) -> None:
         menu_bar = self.viz.window.nametowidget(self.viz.window.cget("menu"))
         labels = [menu_bar.entrycget(i, "label") for i in range(menu_bar.index("end") + 1)]
-        self.assertEqual(labels, ["File", "Indicators", "Strategies", "Data", "Reset"])
+        # A blank item and the wifi item come after these, and show no text.
+        self.assertEqual(labels[:5], ["File", "Indicators", "Strategies", "Data", "Reset"])
 
     def test_the_reset_entry_opens_a_confirmation_modal(self) -> None:
         menu_bar = self.viz.window.nametowidget(self.viz.window.cget("menu"))

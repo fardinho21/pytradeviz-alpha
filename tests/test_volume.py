@@ -18,7 +18,7 @@ from test_roi import load_price_rows
 from timeframes import resample
 from trend import DOWN, SIDEWAYS, UP, layered_trend_details, layered_trend_states, obv_direction_states
 
-AMZN_PATH = Path(__file__).resolve().parents[1] / "data" / "AMZN_10_year_OHLC.csv"
+AMZN_PATH = Path(__file__).resolve().parents[1] / "data" / "AMZN_29_year_OHLCV.csv"
 NO_VOLUME = {"rsi": None, "ema": None, "sma": None}
 
 
@@ -67,7 +67,7 @@ class VolumeLoaderTests(unittest.TestCase):
         source = PaginatedPriceData(AMZN_PATH, require_named_columns=True)
         first = source.load_initial()[0]
         self.assertTrue(source.has_volume)
-        self.assertEqual(first[5]["volume"], 119546760.0)
+        self.assertEqual(first[5]["volume"], 1443120000)
 
     def test_negative_or_unreadable_volume_is_rejected(self) -> None:
         for bad in ("-5", "abc", "nan"):

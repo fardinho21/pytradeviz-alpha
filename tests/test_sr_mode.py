@@ -122,6 +122,14 @@ class SupportResistanceModeTests(unittest.TestCase):
                 return index, enabled, disabled
         self.fail("the sample data has no candle with both enabled and disabled windows")
 
+    def first_index_with_levels(self, label: str) -> int:
+        """The oldest candle with levels in a window; the first weeks of the sample have none."""
+        finder = self.viz.levels_for_chart()[0]
+        for index in range(len(self.viz.price_data)):
+            if finder.levels_at(index, label):
+                return index
+        self.fail(f"the sample data has no candle with levels in the {label} window")
+
     def test_sr_button_sits_next_to_export_button(self) -> None:
         export_column = self.viz.export_button.grid_info()["column"]
         self.assertEqual(self.viz.sr_button.cget("text"), "S-R")
@@ -273,7 +281,8 @@ class SupportResistanceModeTests(unittest.TestCase):
 
     def test_theme_toggle_redraws_popups(self) -> None:
         self.enter_mode()
-        self.click_candle(click_candidates(self.viz)[0])
+        # The first popup is the 1M window's, and only a window with levels has the canvas fill.
+        self.click_candle(self.first_index_with_levels("1M"))
         self.viz.toggle_dark_mode()
         self.assertEqual(len(self.viz._sr_popup_items), 8)
         fill = self.viz.canvas.itemcget(self.viz._sr_popup_items[0], "fill")

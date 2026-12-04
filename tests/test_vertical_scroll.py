@@ -19,9 +19,9 @@ from pytradeviz import PyTradeViz
 )
 class VerticalScrollStartTests(unittest.TestCase):
     def setUp(self) -> None:
-        path = Path(__file__).resolve().parents[1] / "data" / "XRP_4_year_ohlc_no_vol.csv"
+        path = Path(__file__).resolve().parents[1] / "data" / "XRP_9_year_OHLCV.csv"
         with path.open(newline="") as file:
-            rows = list(csv.reader(file))[1:]
+            rows = list(csv.reader(file))[2:]
         price_data = [
             [row[0].split("-"), *(float(v) for v in row[1:5]),
              {"rsi": None}]

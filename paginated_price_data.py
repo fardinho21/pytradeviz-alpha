@@ -19,6 +19,11 @@ close, indicators]``. Date parts are zero-padded strings and each indicators
 dictionary is independent. A failed page conversion does not advance the
 cursor. Input paths may be strings or pathlib.Path objects. An empty data
 section raises ValueError.
+
+``append_records()`` writes daily records of the days after the file's latest
+date at the end of the file, laid out like the file's latest record, and
+indexes them, so that they load as the next page. It writes only to a file
+that is as it was when it was indexed.
 """
 
 from __future__ import annotations
@@ -29,7 +34,7 @@ import os
 from bisect import bisect_left
 from datetime import datetime
 from math import isfinite
-from typing import Any, Dict, List, Optional, Tuple, Union
+from typing import Any, Dict, List, Optional, Sequence, Tuple, Union
 
 DATE_COLUMN_NAMES = ("date", "datetime")
 DATE_FORMATS = (
@@ -91,6 +96,23 @@ def _parse_date(row: List[str], line: int, column: int = 1) -> datetime:
     raise ValueError(f"CSV record ending on line {line}: invalid date {row[column]!r}")
 
 
+def _date_format(text: str) -> str:
+    """Return the first of DATE_FORMATS that reads a date."""
+    for date_format in DATE_FORMATS:
+        try:
+            datetime.strptime(text, date_format)
+        except ValueError:
+            continue
+        return date_format
+    raise ValueError(f"invalid date {text!r}")
+
+
+def _file_stamp(file: Any) -> Tuple[int, int]:
+    """Return the size of an open file and the time of its last change."""
+    status = os.fstat(file.fileno())
+    return status.st_size, status.st_mtime_ns
+
+
 def _parse_price(text: str) -> float:
     """Convert an OHLC field to float, accepting a leading dollar sign."""
     return float(text.strip().replace("$", ""))
@@ -123,6 +145,8 @@ class PaginatedPriceData:
         self._file_path = file_path
         records: List[Tuple[datetime, int, int]] = []
         with open(file_path, encoding="utf-8-sig", newline="") as file:
+            # What append_records() knows the indexed file by.
+            self._stamp = _file_stamp(file)
             reader = csv.reader(iter(file.readline, ""), strict=True)
             try:
                 columns, leading = self._find_named_header(reader)
@@ -206,6 +230,20 @@ class PaginatedPriceData:
         """Whether any records remain, including before the initial load."""
         return self._cursor < len(self._records)
 
+    def _read_record(self, file: Any, date: datetime, offset: int, line: int) -> List[str]:
+        """Reread an indexed record, which must still hold its date."""
+        file.seek(offset)
+        reader = csv.reader(iter(file.readline, ""), strict=True)
+        try:
+            row = next(reader, None)
+        except csv.Error as exc:
+            raise ValueError(f"Malformed CSV near indexed line {line}: {exc}") from exc
+        if row is None:
+            raise ValueError(f"CSV record at indexed line {line} is missing")
+        if _parse_date(row, line, self._date_column) != date:
+            raise ValueError(f"CSV timestamp changed at indexed line {line}")
+        return row
+
     def _load_until(
         self, boundary: Optional[datetime], interval: int
     ) -> List[List[Any]]:
@@ -213,16 +251,7 @@ class PaginatedPriceData:
         page: List[List[Any]] = []
         with open(self._file_path, encoding="utf-8-sig", newline="") as file:
             for date, offset, line in self._records[self._cursor:end]:
-                file.seek(offset)
-                reader = csv.reader(iter(file.readline, ""), strict=True)
-                try:
-                    row = next(reader, None)
-                except csv.Error as exc:
-                    raise ValueError(f"Malformed CSV near indexed line {line}: {exc}") from exc
-                if row is None:
-                    raise ValueError(f"CSV record at indexed line {line} is missing")
-                if _parse_date(row, line, self._date_column) != date:
-                    raise ValueError(f"CSV timestamp changed at indexed line {line}")
+                row = self._read_record(file, date, offset, line)
                 if len(row) <= max(self._ohlc_columns):
                     raise ValueError(f"CSV record ending on line {line}: missing OHLC values")
                 try:
@@ -271,3 +300,102 @@ class PaginatedPriceData:
             interval += 1
             boundary = _add_months(anchor, 12 + interval * 3)
         return self._load_until(boundary, interval)
+
+    def append_records(self, lines: Sequence[str]) -> int:
+        """Add the records of the days after the latest date to the file, and return how many.
+
+        Each line is ``date,open,high,low,close,volume``, with the date as ``YYYY-MM-DD`` and
+        the volume empty where there is none. Lines may come in any order. Those for days up
+        to the file's latest date are left out, and of two lines for one day the first counts.
+        A record is written like the file's latest one: its date in that format, a ``$``
+        before a price that has one there, each value in its column and the other columns
+        empty. Where the file has a volume column, records are added only up to the first one
+        without a volume.
+
+        Raises ValueError before anything is written: for a line that is no such record, when
+        the first record to add lacks the volume that the file has, and when the file is not
+        as it was when it was indexed. Filesystem errors propagate unchanged.
+        """
+        days: Dict[datetime, List[str]] = {}
+        for number, text in enumerate(lines, start=1):
+            fields = [field.strip() for field in text.split(",")]
+            if len(fields) != 6:
+                raise ValueError(
+                    f"New record {number}: expected date, open, high, low, close and volume"
+                )
+            try:
+                day = datetime.strptime(fields[0], "%Y-%m-%d")
+            except ValueError as exc:
+                raise ValueError(f"New record {number}: invalid date {fields[0]!r}") from exc
+            try:
+                if not all(isfinite(float(field)) for field in fields[1:5]):
+                    raise ValueError("non-finite price")
+            except ValueError as exc:
+                raise ValueError(f"New record {number}: invalid OHLC values") from exc
+            if fields[5]:
+                try:
+                    _parse_volume(fields[5])
+                except ValueError as exc:
+                    raise ValueError(f"New record {number}: invalid volume") from exc
+            days.setdefault(day, fields)
+
+        latest = self._dates[-1].date()
+        new_days = sorted(day for day in days if day.date() > latest)
+        if self._volume_column is not None:
+            for position, day in enumerate(new_days):
+                if days[day][5]:
+                    continue
+                if position == 0:
+                    raise ValueError(
+                        f"The new record of {day:%Y-%m-%d} has no volume, and the file keeps "
+                        "a volume for each record"
+                    )
+                # A later day is not added either, or this one would be missing for good.
+                del new_days[position:]
+                break
+        if not new_days:
+            return 0
+
+        with open(self._file_path, "r+b") as file:
+            if _file_stamp(file) != self._stamp:
+                raise ValueError(
+                    f"{os.path.basename(os.fspath(self._file_path))} has changed since it was "
+                    "opened. Open it again to add records to it."
+                )
+            with open(self._file_path, encoding="utf-8-sig", newline="") as text_file:
+                terminator = "\r\n" if text_file.readline().endswith("\r\n") else "\n"
+                latest_row = self._read_record(text_file, *self._records[-1])
+            date_format = _date_format(latest_row[self._date_column].strip())
+            dollar = [
+                column < len(latest_row) and latest_row[column].strip().startswith("$")
+                for column in self._ohlc_columns
+            ]
+            columns = [self._date_column, *self._ohlc_columns]
+            if self._volume_column is not None:
+                columns.append(self._volume_column)
+            width = max(len(latest_row), max(columns) + 1)
+            chunks: List[bytes] = []
+            for day in new_days:
+                row = [""] * width
+                row[self._date_column] = day.strftime(date_format)
+                for column, price, sign in zip(self._ohlc_columns, days[day][1:5], dollar):
+                    row[column] = ("$" if sign else "") + price
+                if self._volume_column is not None:
+                    row[self._volume_column] = days[day][5]
+                chunks.append((",".join(row) + terminator).encode("utf-8"))
+            # The last line of the file may end without a line ending.
+            file.seek(-1, os.SEEK_END)
+            start = b"" if file.read(1) in (b"\n", b"\r") else terminator.encode("utf-8")
+            offset = file.seek(0, os.SEEK_END) + len(start)
+            file.write(start + b"".join(chunks))
+            file.flush()
+            self._stamp = _file_stamp(file)
+
+        # A record's offset is where its bytes start, which is what tell() gives for a line.
+        line = max(record[2] for record in self._records)
+        for day, chunk in zip(new_days, chunks):
+            line += 1
+            self._records.append((day, offset, line))
+            self._dates.append(day)
+            offset += len(chunk)
+        return len(new_days)

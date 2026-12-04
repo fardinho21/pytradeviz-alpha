@@ -30,10 +30,19 @@ def candles(*prices: Sequence[float]) -> List[List[Any]]:
 
 
 def load_price_rows() -> List[List[Any]]:
-    path = Path(__file__).resolve().parents[1] / "data" / "XRP_4_year_ohlc_no_vol.csv"
+    path = Path(__file__).resolve().parents[1] / "data" / "XRP_9_year_OHLCV.csv"
     with path.open(newline="") as file:
-        rows = list(csv.reader(file))[1:]
+        rows = list(csv.reader(file))[2:]
     return [[row[0].split("-"), *(float(value) for value in row[1:5]), {}] for row in rows]
+
+
+def before_2026(rows: List[List[Any]]) -> List[List[Any]]:
+    """The candles of the sample file that the tests of real prices use.
+
+    The file is given new candles as time goes by. The trades that the tests expect were found
+    in the candles up to the end of 2025, which stay as they are.
+    """
+    return [row for row in rows if row[0] < ["2026", "01", "01"]]
 
 
 class NumberTextTests(unittest.TestCase):
@@ -321,11 +330,11 @@ class PositionalTradesTests(unittest.TestCase):
 
 
 class RealPriceTests(unittest.TestCase):
-    """Orders tested on four years of daily XRP prices."""
+    """Orders tested on eight years of daily XRP prices."""
 
     @classmethod
     def setUpClass(cls) -> None:
-        cls.rows = load_price_rows()
+        cls.rows = before_2026(load_price_rows())
 
     def check_trades(self, boxes: Sequence[str]) -> List[Trade]:
         """Test the order in ``boxes`` and check each trade against the rows around it."""
@@ -366,8 +375,8 @@ class RealPriceTests(unittest.TestCase):
 
     def test_every_trade_follows_the_rules(self) -> None:
         for boxes, count in (
-            (("0.5", "10", "5"), 30), (("0.5", "20", "10"), 23), (("0.6", "25", "10"), 18),
-            (("1", "10", "5"), 21), (("0.3", "50", "20"), 10), (("0.5", "1000", "50"), 4),
+            (("0.5", "10", "5"), 56), (("0.5", "20", "10"), 36), (("0.6", "25", "10"), 30),
+            (("1", "10", "5"), 28), (("0.3", "50", "20"), 12), (("0.5", "1000", "50"), 3),
             (("0.25", "3", "1.5"), None), (("1.9", "0.5", "0.5"), None), (("5", "10", "5"), 0),
         ):
             trades = self.check_trades(boxes)
@@ -379,14 +388,13 @@ class RealPriceTests(unittest.TestCase):
         trades = self.check_trades(("0.5", "1000", "50"))
         self.assertEqual(
             [(trade.buy_index, trade.sell_index) for trade in trades],
-            [(0, 102), (140, 467), (934, 964), (1002, None)],
+            [(34, 658), (1110, 1140), (1180, None)],
         )
         self.assertEqual(
             [("-".join(rows[trade.buy_index][0]),
               None if trade.sell_index is None else "-".join(rows[trade.sell_index][0]))
              for trade in trades],
-            [("2018-05-04", "2018-08-14"), ("2018-09-21", "2019-08-14"),
-             ("2020-11-23", "2020-12-23"), ("2021-01-30", None)],
+            [("2017-12-13", "2019-08-29"), ("2020-11-23", "2020-12-23"), ("2021-02-01", None)],
         )
         # The price never reached the target of 5.5, so every sale was at the stop of 0.25.
         self.assertEqual({trade.sell_price for trade in trades[:-1]}, {Decimal("0.25")})

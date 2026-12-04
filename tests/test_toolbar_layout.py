@@ -67,7 +67,9 @@ class ToolbarLayoutTests(unittest.TestCase):
 
     def test_menu_bar_structure(self) -> None:
         menu_bar = self.viz.window.nametowidget(self.viz.window.cget("menu"))
-        self.assertEqual(self.menu_labels(menu_bar), ["File", "Indicators", "Strategies", "Data", "Reset"])
+        # The last two items show no text: a blank one, then the wifi item at the right end.
+        self.assertEqual(
+            self.menu_labels(menu_bar), ["File", "Indicators", "Strategies", "Data", "Reset", "", ""])
         indicators = menu_bar.nametowidget(menu_bar.entrycget(1, "menu"))
         self.assertEqual(self.menu_labels(indicators), [
             "Moving Averages",
@@ -112,12 +114,12 @@ class ToolbarLayoutTests(unittest.TestCase):
     def test_file_menu_items(self) -> None:
         self.assertEqual(
             self.menu_labels(self.file_menu()),
-            ["Open Data File", "Close Data File", "About", "Exit"],
+            ["Open Data File", "Close Data File", "Price Update Settings", "About", "Exit"],
         )
 
     def test_about_item_opens_modal_with_program_info(self) -> None:
         before = set(self.viz.window.winfo_children())
-        self.file_menu().invoke(2)
+        self.file_menu().invoke(3)
         self.viz.window.update()
         opened = [w for w in self.viz.window.winfo_children()
                   if isinstance(w, tk.Toplevel) and w not in before]
@@ -128,7 +130,7 @@ class ToolbarLayoutTests(unittest.TestCase):
         self.assertIn(platform.python_version(), text)
 
     def test_exit_item_closes_program(self) -> None:
-        self.file_menu().invoke(3)
+        self.file_menu().invoke(4)
         with self.assertRaises(tk.TclError):
             self.viz.window.winfo_exists()
 

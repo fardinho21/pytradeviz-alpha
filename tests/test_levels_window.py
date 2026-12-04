@@ -13,7 +13,7 @@ from unittest import mock
 
 from breakout import ATR_REJECTION, average_true_range
 from drawings import DASHED, DOTTED, STYLE_DASHES
-from levels import SUPPORT
+from levels import SUPPORT, Segment, merge_crowded_segments
 from pytradeviz import PyTradeViz
 from test_roi import load_price_rows
 
@@ -88,6 +88,27 @@ class LevelsWindowTests(unittest.TestCase):
         self.find_button(window, "Apply").invoke()
         self.viz.window.update()
 
+    def scroll_to_levels(self, *labels: str) -> None:
+        """Centre the view on the oldest candle that has levels in each of these windows.
+
+        Only the levels in view are drawn, and the first weeks of the sample data have none.
+        """
+        finder, _, _ = self.viz.levels_for_chart()
+        index = next(i for i in range(len(self.viz.price_data))
+                     if all(finder.levels_at(i, label) for label in labels))
+        canvas = self.viz.canvas
+        total = canvas.bbox("all")[2]
+        canvas.xview_moveto(max(0.0, (self.viz.candle_x(index) - canvas.winfo_width() / 2) / total))
+        self.viz.window.update()
+
+    def static_levels_as_drawn(self, label: str) -> List[Segment]:
+        """The latest levels of a window as Static mode draws them: crowded ones are averaged."""
+        finder, _, _ = self.viz.levels_for_chart()
+        last = len(self.viz.price_data) - 1
+        spans = [Segment(0, last, level.price, level.kind, last, level.touches)
+                 for level in finder.static_levels(label)]
+        return merge_crowded_segments(spans, self.viz.price_to_y)
+
     def test_indicators_menu_opens_the_window(self) -> None:
         self.viz.open_levels_window(tk)
         self.viz.window.update()
@@ -98,12 +119,14 @@ class LevelsWindowTests(unittest.TestCase):
                 window.destroy()
 
     def test_nothing_is_drawn_until_a_window_is_shown(self) -> None:
+        self.scroll_to_levels("1M", "2M", "3M", "6M")
         window = self.open_levels_window()
         self.apply(window)
         for label in ("1M", "2M", "3M", "6M"):
             self.assertEqual(self.level_items(label), [], label)
 
     def test_apply_draws_the_chosen_window_in_its_color(self) -> None:
+        self.scroll_to_levels("6M")
         window = self.open_levels_window()
         self.show_window(window, "6M", "Red")
         self.apply(window)
@@ -147,11 +170,10 @@ class LevelsWindowTests(unittest.TestCase):
         rejections = self.items_tagged("6M", "level_rejection")
         for item in rejections:
             self.assertEqual(self.viz.canvas.itemcget(item, "dash"), dotted)
-        finder, _, _ = self.viz.levels_for_chart()
         study = self.viz.breakout_study("6M")
         last = len(self.viz.price_data) - 1
         expected = []
-        for level in finder.static_levels("6M"):
+        for level in self.static_levels_as_drawn("6M"):
             distance = study.rejection_distance(last, level.price)
             above = level.kind == SUPPORT
             price = level.price + distance if above else level.price - distance
@@ -186,6 +208,8 @@ class LevelsWindowTests(unittest.TestCase):
             self.assertLessEqual(max(xs), right + 1)
 
     def test_each_window_is_drawn_separately(self) -> None:
+        # 1M has levels in this view too, so it stays empty only because it is not shown.
+        self.scroll_to_levels("1M", "2M", "3M")
         window = self.open_levels_window()
         self.show_window(window, "2M", "Blue")
         self.show_window(window, "3M", "Green")
@@ -195,6 +219,7 @@ class LevelsWindowTests(unittest.TestCase):
         self.assertEqual(self.level_items("1M"), [])
 
     def test_hiding_a_window_removes_its_levels(self) -> None:
+        self.scroll_to_levels("6M")
         window = self.open_levels_window()
         self.show_window(window, "6M", "Red")
         self.apply(window)
@@ -207,8 +232,7 @@ class LevelsWindowTests(unittest.TestCase):
         self.choose(window, "Static (latest levels across the whole chart)")
         self.show_window(window, "6M", "Red")
         self.apply(window)
-        finder, _, _ = self.viz.levels_for_chart()
-        self.assertEqual(len(self.level_items("6M")), 2 * len(finder.static_levels("6M")))
+        self.assertEqual(len(self.level_items("6M")), 2 * len(self.static_levels_as_drawn("6M")))
 
     def test_invalid_settings_are_rejected_and_not_applied(self) -> None:
         window = self.open_levels_window()
@@ -243,6 +267,7 @@ class LevelsWindowTests(unittest.TestCase):
         self.assertEqual(self.viz.levels_applied["rejection"], "2%")
 
     def test_odds_labels_show_probability_or_sample_size(self) -> None:
+        self.scroll_to_levels("6M")
         window = self.open_levels_window()
         self.show_window(window, "6M", "Red")
         self.apply(window)
@@ -264,6 +289,7 @@ class LevelsWindowTests(unittest.TestCase):
         self.assertEqual(self.odds_labels("3M"), [])
 
     def test_replacing_the_data_clears_the_levels(self) -> None:
+        self.scroll_to_levels("6M")
         window = self.open_levels_window()
         self.show_window(window, "6M", "Red")
         self.apply(window)
